@@ -25,14 +25,17 @@
 export interface DshWorkspace {
   /** Stable uuid; never the path. */
   readonly id: string
-  /** Canonical absolute directory path. */
-  readonly path: string
+  /** Canonical absolute directory path (DSH through 0.3.x; 0.4 removed it in favour of the default environment). */
+  readonly path?: string
+  /** 0.4+: the environment whose main directory is this workspace's primary directory. */
+  readonly defaultEnvironmentId?: string
   readonly title: string
   readonly createdAt: string
   readonly updatedAt: string
   readonly sessionIds: readonly string[]
   setTitle(title: string): Promise<void>
-  status(): Promise<'ok' | 'missing-dir'>
+  /** Removed in 0.4: whether the primary directory still exists. */
+  status?(): Promise<'ok' | 'missing-dir'>
   /** Move one accounted session into this workspace's manual order. */
   insertSessionBefore?(sessionId: string, beforeSessionId?: string): Promise<void>
   /** Attach an existing session to this workspace registration. */
@@ -53,6 +56,10 @@ export interface DshWorkspaceRegistry {
   list(): DshWorkspace[]
   delete(id: string): Promise<boolean>
   resolveByPath(path: string): Promise<DshWorkspace | undefined>
+  /** 0.4+: the workspace-owned environment records, keyed by `defaultEnvironmentId`. */
+  readonly environments?: {
+    mainDirectory(id: string): string
+  }
   /**
    * Archive / unarchive one session — the registry-global set the DSH sidebar's
    * archive feature writes. Archiving also drops the session's pin; archiving a
@@ -96,6 +103,22 @@ export interface DshSessionSummary {
     /** `Partial<SessionProjectionSummaryValues>` — a partial map of projection views. */
     readonly values: Readonly<Record<string, unknown>>
   }
+}
+
+/** One hit of the 0.4 `ctx.sessionSearch` service. Legacy hits carry a top-level `snippet`. */
+export interface DshSessionSearchHit {
+  readonly sessionId: string
+  readonly snippet?: string
+  readonly cwd?: string
+  readonly match?: { readonly snippet?: string }
+}
+
+/** `ctx.sessionSearch` (DSH 0.4+) — cross-session full-text search. */
+export interface DshSessionSearchService {
+  search?(
+    query: { readonly query: string; readonly limit?: number },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<{ readonly items: readonly DshSessionSearchHit[]; readonly hasMore: boolean }>
 }
 
 /** One durable session event as returned by `ctx.sessionQuery.readSession()`. */
@@ -543,7 +566,13 @@ export interface DshFileSystem {
     signal?: AbortSignal,
   ): Promise<Uint8Array>
   listDir(target: DshFsTarget, signal?: AbortSignal): Promise<readonly DshFsDirEntry[]>
-  writeText(target: DshFsTarget, content: string, expected?: unknown, signal?: AbortSignal): Promise<{
+  writeText(
+    target: DshFsTarget,
+    content: string,
+    expected?: unknown,
+    signal?: AbortSignal,
+    sandboxPolicy?: DshSandboxExecutionPolicy,
+  ): Promise<{
     readonly operation: 'create' | 'update'
   }>
   /**
@@ -554,6 +583,7 @@ export interface DshFileSystem {
     target: DshFsTarget,
     expected?: { readonly version: unknown },
     signal?: AbortSignal,
+    sandboxPolicy?: DshSandboxExecutionPolicy,
   ): Promise<{ readonly before: string | null }>
   /**
    * Move (or rename) one file inside the seam. A two-phase operation: the
@@ -568,6 +598,7 @@ export interface DshFileSystem {
       readonly expectedDestination?: unknown
     },
     signal?: AbortSignal,
+    sandboxPolicy?: DshSandboxExecutionPolicy,
   ): Promise<{
     readonly sourceBefore: string | null
     readonly destination: { readonly operation: 'create' | 'update'; readonly before: string | null }
@@ -671,7 +702,14 @@ export interface DshShellExecutor {
  */
 export interface DshSandboxPolicy {
   readonly defaultMode?: string
-  resolve?(request?: unknown): { mode: string }
+  resolve?(request?: unknown): DshSandboxExecutionPolicy
+}
+
+/** The per-call policy the sandbox-enforcing filesystem seam accepts in 0.4+. */
+export interface DshSandboxExecutionPolicy {
+  readonly mode: string
+  readonly workspaceRoot?: string
+  readonly additionalWritableRoots?: readonly string[]
 }
 
 /** `ctx.approval` — packages/interaction/user-approval/src/index.ts */
@@ -718,8 +756,9 @@ export interface DshSubagentDescendant extends DshSubagentChild {
 
 /** `ctx.subagents` — the parent/child topology of the sessions this instance ran. */
 export interface DshSubagentService {
-  listChildren(parentSessionId: string, signal?: AbortSignal): Promise<readonly DshSubagentChild[]>
-  listDescendants(rootSessionId: string, signal?: AbortSignal): Promise<readonly DshSubagentDescendant[]>
+  /** Removed in 0.4; `listDescendants` carries the whole tree including direct children. */
+  listChildren?(parentSessionId: string, signal?: AbortSignal): Promise<readonly DshSubagentChild[]>
+  listDescendants?(rootSessionId: string, signal?: AbortSignal): Promise<readonly DshSubagentDescendant[]>
 }
 
 /** One skill in the catalog — the fields of `SkillSummary` this endpoint reports. */
@@ -871,9 +910,37 @@ export interface DshForgeSessionService {
   changeRequests(session: DshSessionHandle): readonly DshSessionChangeRequest[]
 }
 
+/** One branch `diffBases` can compare with (DSH 0.4+). */
+export interface DshForgeBaseBranch {
+  readonly ref: string
+  readonly name: string
+  readonly worktree?: string
+}
+
+/** The `diffBases` answer that replaced `branches()` in DSH 0.4. */
+export interface DshForgeBaseBranches {
+  readonly automatic: { readonly name: string; readonly worktree: boolean } | null
+  readonly remote: readonly DshForgeBaseBranch[]
+  readonly local: readonly DshForgeBaseBranch[]
+}
+
+/** The slice of `follow()`'s panel state needed to read the current branch. */
+export interface DshForgePanelState {
+  readonly checkout?:
+    | { readonly state: 'pending' }
+    | { readonly state: 'none' }
+    | { readonly state: 'failed'; readonly message?: string }
+    | { readonly state: 'ready'; readonly checkout: { readonly branch: string | null } }
+}
+
 /** `ctx.forgePanel` — the panel's read side: branches, local diffs, checks, diffs. */
 export interface DshForgePanelService {
-  branches(session: DshSessionHandle, signal?: AbortSignal): Promise<{ readonly current: string | null; readonly branches: readonly string[] }>
+  /** DSH through 0.3.x. Removed in 0.4. */
+  branches?(session: DshSessionHandle, signal?: AbortSignal): Promise<{ readonly current: string | null; readonly branches: readonly string[] }>
+  /** DSH 0.4+: branches the branch scope can compare with. */
+  diffBases?(session: DshSessionHandle, head: string | null, query: string, signal?: AbortSignal): Promise<DshForgeBaseBranches>
+  /** DSH 0.4+: the panel state stream; its checkout carries the current branch. */
+  follow?(session: DshSessionHandle, signal: AbortSignal): AsyncIterable<DshForgePanelState>
   localDiff(
     session: DshSessionHandle,
     scope: { readonly kind: 'branch' | 'uncommitted' | 'unstaged' | 'staged' },
@@ -913,14 +980,14 @@ export type DshScheduleTiming =
  */
 export type DshScheduleTargetRequest =
   | { readonly kind: 'session'; readonly sessionId: string }
-  | { readonly kind: 'new_once'; readonly create?: { readonly cwd?: string; readonly agentPreset?: string } }
-  | { readonly kind: 'new'; readonly create?: { readonly cwd?: string; readonly agentPreset?: string } }
+  | { readonly kind: 'new_once'; readonly create?: { readonly cwd?: string; readonly workspaceId?: string; readonly agentPreset?: string } }
+  | { readonly kind: 'new'; readonly create?: { readonly cwd?: string; readonly workspaceId?: string; readonly agentPreset?: string } }
 
 /** The resolved target of a stored task — `ScheduleTarget`. */
 export type DshScheduleTarget =
   | { readonly kind: 'session'; readonly sessionId: string }
-  | { readonly kind: 'new_once'; readonly sessionId: string; readonly create: { readonly cwd?: string; readonly agentPreset?: string } }
-  | { readonly kind: 'new'; readonly create: { readonly cwd?: string; readonly agentPreset?: string } }
+  | { readonly kind: 'new_once'; readonly sessionId: string; readonly create: { readonly cwd?: string; readonly workspaceId?: string; readonly agentPreset?: string } }
+  | { readonly kind: 'new'; readonly create: { readonly cwd?: string; readonly workspaceId?: string; readonly agentPreset?: string } }
 
 /**
  * One stored scheduled task — `ScheduleCatalogEntry` in the 0.2.2 catalog.
@@ -1252,6 +1319,10 @@ export interface DshToolRegistry {
   executable?(name: string, scope?: unknown, toolSet?: unknown): DshToolDefinition | undefined
   /** 0.2.2+: read visible definitions. */
   definitions?(scope?: unknown, toolSet?: unknown): readonly DshToolDefinition[]
+  /** 0.4+: the replacement for schemas()/definitions(); returns visible tool definitions. */
+  getAll?(scope?: unknown): readonly DshToolDefinition[]
+  /** 0.4+: resolve one visible definition by name. */
+  get?(name: string, scope?: unknown): DshToolDefinition | undefined
 }
 
 /** One registered definition, as `ctx.tools.definitions` reports it. */

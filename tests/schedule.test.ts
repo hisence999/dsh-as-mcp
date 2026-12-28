@@ -315,6 +315,45 @@ describe('schedule_edit', () => {
   })
 })
 
+describe('DSH 0.4 workspace targets', () => {
+  it('passes workspaceId for a new conversation', async () => {
+    const schedule = scheduleDouble()
+    const { driver } = makeDriver({ schedule })
+    await driver.createScheduledTask({
+      title: 'hourly sweep',
+      prompt: 'check the build',
+      afterSeconds: 60,
+      target: 'new',
+      workspaceId: 'ws-1',
+    })
+    const call = schedule.calls[0] as { request: AnyRecord }
+    expect(call.request.target).toEqual({ kind: 'new', create: { workspaceId: 'ws-1' } })
+  })
+
+  it('refuses cwd together with workspaceId', async () => {
+    const { driver } = makeDriver({ schedule: scheduleDouble() })
+    await expect(driver.createScheduledTask({
+      title: 'x', prompt: 'y', afterSeconds: 60, target: 'new', cwd: '/repo', workspaceId: 'ws-1',
+    })).rejects.toThrow(/cwd or workspaceId, not both/)
+    await expect(driver.editScheduledTask({
+      scheduleId: 'schedule-1', action: 'update', target: 'new', cwd: '/repo', workspaceId: 'ws-1',
+    })).rejects.toThrow(/cwd or workspaceId, not both/)
+  })
+
+  it('updates a new-conversation target to a workspaceId', async () => {
+    const schedule = scheduleDouble({ editResults: [entry({ target: { kind: 'new', create: { workspaceId: 'ws-1' } } })] })
+    const { driver } = makeDriver({ schedule })
+    await driver.editScheduledTask({
+      scheduleId: 'schedule-1',
+      action: 'update',
+      target: 'new',
+      workspaceId: 'ws-1',
+    })
+    const call = schedule.calls[0] as { request: AnyRecord }
+    expect(call.request.patch).toEqual({ target: { kind: 'new', create: { workspaceId: 'ws-1' } } })
+  })
+})
+
 describe('a profile without the service', () => {
   it('names the bundle that provides the schedule store', async () => {
     const { driver } = makeDriver({ schedule: null })
