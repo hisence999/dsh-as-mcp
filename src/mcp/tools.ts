@@ -1601,7 +1601,9 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
           + '`afterSeconds` for a one-shot N seconds from now, or `everySeconds` for a fixed interval. `target` '
           + 'decides where each delivery lands: "session" updates an existing conversation (needs `sessionId`), '
           + '"new_once" creates one conversation on the first delivery and reuses it, "new" starts a fresh '
-          + 'conversation every time; the two new-conversation targets accept `cwd` and `agentPreset`. Tasks '
+          + 'conversation every time; the two new-conversation targets accept `workspaceId` (DSH 0.4+, creates '
+          + 'the session in that workspace), `cwd` and `agentPreset`. On DSH 0.4+ `cwd` alone no longer puts '
+          + 'the new session into a workspace, so pass `workspaceId` to keep it grouped. Tasks '
           + 'belong to the Host, not to a session, so this surface is refused while session.scope is "owned" — '
           + 'a Host record has no owning session to filter on. The reply is the stored task with its generated '
           + 'id, first occurrence and status.',
@@ -1631,7 +1633,8 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
             .optional()
             .describe('Where deliveries land. Defaults to "session" when sessionId is given, otherwise "new".'),
           sessionId: z.string().optional().describe('Existing conversation to update (target "session").'),
-          cwd: z.string().optional().describe('Directory for a created conversation (target "new"/"new_once").'),
+          cwd: z.string().optional().describe('Directory for a created conversation (target "new"/"new_once"); on DSH 0.4+ it does not put the session in a workspace. Mutually exclusive with workspaceId.'),
+          workspaceId: z.string().optional().describe('Workspace id for a created conversation (DSH 0.4+, target "new"/"new_once"); group the session under that workspace. Mutually exclusive with cwd.'),
           agentPreset: z.string().optional().describe('Agent preset for a created conversation.'),
         }),
         annotations: { openWorldHint: false },
@@ -1645,6 +1648,7 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
         ...(args.target === undefined ? {} : { target: args.target }),
         ...(args.sessionId === undefined ? {} : { sessionId: args.sessionId }),
         ...(args.cwd === undefined ? {} : { cwd: args.cwd }),
+        ...(args.workspaceId === undefined ? {} : { workspaceId: args.workspaceId }),
         ...(args.agentPreset === undefined ? {} : { agentPreset: args.agentPreset }),
       }))),
     )
@@ -1698,7 +1702,7 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
         description:
           'Change or remove one Host scheduled task. action "update" needs at least one of `title`, `prompt`, a '
           + 'timing form (`rrule`, `afterSeconds` or `everySeconds`), a `target` (with `sessionId` for "session", '
-          + 'or `cwd`/`agentPreset` for "new"/"new_once"), or `active` — `false` pauses the task and `true` '
+          + 'or `workspaceId`/`cwd`/`agentPreset` for "new"/"new_once"), or `active` — `false` pauses the task and `true` '
           + 'resumes it (a resume needs a future occurrence, so supply a new timing if the old rule is '
           + 'exhausted). action "delete" removes the task and its saved delivery records and accepts no change '
           + 'fields. `expectedUpdatedAt` is the lost-update guard: if the task changed after that read, the call '
@@ -1713,7 +1717,8 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
           everySeconds: z.number().positive().optional().describe('New fixed-interval timing, seconds.'),
           target: z.enum(['session', 'new_once', 'new']).optional().describe('New delivery target kind.'),
           sessionId: z.string().optional().describe('Existing conversation for target "session".'),
-          cwd: z.string().optional().describe('Directory for a created conversation.'),
+          cwd: z.string().optional().describe('Directory for a created conversation; on DSH 0.4+ it does not put the session in a workspace. Mutually exclusive with workspaceId.'),
+          workspaceId: z.string().optional().describe('Workspace id for a created conversation (DSH 0.4+), keeping it grouped under that workspace. Mutually exclusive with cwd.'),
           agentPreset: z.string().optional().describe('Agent preset for a created conversation.'),
           active: z.boolean().optional().describe('false pauses the task, true resumes it.'),
           expectedUpdatedAt: z
@@ -1735,6 +1740,7 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
         ...(args.target === undefined ? {} : { target: args.target }),
         ...(args.sessionId === undefined ? {} : { sessionId: args.sessionId }),
         ...(args.cwd === undefined ? {} : { cwd: args.cwd }),
+        ...(args.workspaceId === undefined ? {} : { workspaceId: args.workspaceId }),
         ...(args.agentPreset === undefined ? {} : { agentPreset: args.agentPreset }),
         ...(args.active === undefined ? {} : { active: args.active }),
         ...(args.expectedUpdatedAt === undefined ? {} : { expectedUpdatedAt: args.expectedUpdatedAt }),

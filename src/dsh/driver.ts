@@ -31,7 +31,10 @@ import {
   type DshApprovalService,
   type DshSessionQuery,
   type DshSessionSummary,
+  type DshSessionSearchHit,
+  type DshSessionSearchService,
   type DshSandboxPolicy,
+  type DshSandboxExecutionPolicy,
   type DshAgentPresetInfo,
   type DshAgentPresetRegistry,
   type DshLlmModelInfo,
@@ -44,6 +47,7 @@ import {
   type DshShellExecutor,
   type DshShellProcess,
   type DshShellRunResult,
+  type DshWorkspace,
   type DshWorkspaceRegistry,
   type DshRestoredWorktree,
   type DshWorktreeRecord,
@@ -1377,7 +1381,8 @@ export class DshDriver {
       // Controller operations whose absence is version-dependent, not
       // configuration-dependent: a caller can tell "refused" from "unavailable".
       sessionQueue: typeof (this.sessionController() as { updateQueue?: unknown } | undefined)?.updateQueue === 'function',
-      sessionSearch: typeof (this.sessionController() as { search?: unknown } | undefined)?.search === 'function',
+      sessionSearch: typeof (this.sessionController() as { search?: unknown } | undefined)?.search === 'function'
+        || typeof serviceOf<DshSessionSearchService>(this.ctx, 'sessionSearch')?.search === 'function',
       sessionRename: typeof (this.sessionController() as { rename?: unknown } | undefined)?.rename === 'function',
       sessionModel: typeof (this.sessionController() as { selectModel?: unknown } | undefined)?.selectModel === 'function',
       // Forking is a controller operation, not a store one.
@@ -1404,7 +1409,8 @@ export class DshDriver {
       // hands back, so the probe checks the members rather than the service.
       workspaceOrganize: typeof this.workspaceRegistry()?.get === 'function',
       // Topology and the instruction library: both read-only, both provider-backed.
-      subagents: typeof this.subagentService()?.listChildren === 'function',
+      subagents: typeof this.subagentService()?.listChildren === 'function'
+        || typeof this.subagentService()?.listDescendants === 'function',
       skills: typeof this.skillService()?.list === 'function',
       forgeSession: typeof this.forgeSessionService()?.changeRequests === 'function',
       forgePanel: typeof this.forgePanelService()?.localDiff === 'function',
@@ -1948,6 +1954,28 @@ export class DshDriver {
     return policy.defaultMode
   }
 
+  /**
+   * The per-call sandbox policy for one agentless filesystem mutation.
+   *
+   * DSH 0.4's sandboxed fs backend fences writes with the deployment's fallback
+   * root unless the caller passes a policy. A file tool's `cwd` is that call's
+   * declared working directory, so it is the workspace-write boundary; without
+   * one, the deployment default (or the service's own fallback) applies.
+   */
+  private fileWriteSandboxPolicy(cwd?: string): DshSandboxExecutionPolicy | undefined {
+    const policy = serviceOf<DshSandboxPolicy>(this.ctx, 'sandboxPolicy')
+    if (policy === undefined || typeof policy.resolve !== 'function') return undefined
+    let resolved: DshSandboxExecutionPolicy
+    try {
+      resolved = policy.resolve()
+    } catch {
+      return undefined
+    }
+    if (cwd === undefined || resolved.mode !== 'workspace-write') return undefined
+    const workspaceRoot = isAbsolute(cwd) ? cwd : resolveAbsolute(cwd)
+    return { ...resolved, workspaceRoot }
+  }
+
   private requireWorkspaceRegistry(): DshWorkspaceRegistry {
     const registry = this.workspaceRegistry()
     if (registry === undefined) {
@@ -2423,6 +2451,8 @@ export class DshDriver {
     target?: 'session' | 'new_once' | 'new'
     sessionId?: string
     cwd?: string
+    /** 0.4+: the workspace a created conversation belongs to (mutually exclusive with cwd). */
+    workspaceId?: string
     agentPreset?: string
   }): Promise<{ task: DshScheduleEntry }> {
     this.assertScheduleSurfaceAllowed('schedule_create')
@@ -2436,9 +2466,13 @@ export class DshDriver {
     if (prompt === '') throw new Error('schedule_create needs a non-empty prompt (the instruction delivered each time)')
     const timing = scheduleTimingOf(request)
 
+    if (request.cwd !== undefined && request.workspaceId !== undefined) {
+      throw new Error('schedule_create accepts cwd or workspaceId, not both')
+    }
     const targetKind = request.target ?? (request.sessionId === undefined ? 'new' : 'session')
     const create = {
       ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
+      ...(request.workspaceId === undefined ? {} : { workspaceId: request.workspaceId }),
       ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
     }
     let target: DshScheduleTargetRequest
@@ -2513,6 +2547,7 @@ export class DshDriver {
     target?: 'session' | 'new_once' | 'new'
     sessionId?: string
     cwd?: string
+    workspaceId?: string
     agentPreset?: string
     active?: boolean
     expectedUpdatedAt?: string | null
@@ -2531,7 +2566,8 @@ export class DshDriver {
       if (request.title !== undefined || request.prompt !== undefined || request.rrule !== undefined
         || request.afterSeconds !== undefined || request.everySeconds !== undefined
         || request.target !== undefined || request.sessionId !== undefined
-        || request.cwd !== undefined || request.agentPreset !== undefined || request.active !== undefined) {
+        || request.cwd !== undefined || request.workspaceId !== undefined
+        || request.agentPreset !== undefined || request.active !== undefined) {
         throw new Error('schedule_edit action "delete" accepts no change fields; delete removes the task and its saved deliveries')
       }
       const result = await service.edit({
@@ -2560,10 +2596,11 @@ export class DshDriver {
       patch.timing = scheduleTimingOf(request)
     }
     if (request.active !== undefined) patch.active = request.active
-    if (request.target !== undefined || request.sessionId !== undefined || request.cwd !== undefined || request.agentPreset !== undefined) {
+    if (request.target !== undefined || request.sessionId !== undefined || request.cwd !== undefined
+      || request.workspaceId !== undefined || request.agentPreset !== undefined) {
       const targetKind = request.target ?? (request.sessionId === undefined ? undefined : 'session')
       if (targetKind === undefined) {
-        throw new Error('schedule_edit: cwd/agentPreset only apply to a "new"/"new_once" target; pass target too')
+        throw new Error('schedule_edit: cwd/workspaceId/agentPreset only apply to a "new"/"new_once" target; pass target too')
       }
       if (targetKind === 'session') {
         if (request.sessionId === undefined) throw new Error('schedule_edit target "session" needs sessionId')
@@ -2573,8 +2610,12 @@ export class DshDriver {
         if (request.sessionId !== undefined) {
           throw new Error(`schedule_edit target "${targetKind}" creates its own conversation, so it must not name sessionId`)
         }
+        if (request.cwd !== undefined && request.workspaceId !== undefined) {
+          throw new Error('schedule_edit accepts cwd or workspaceId, not both')
+        }
         const create = {
           ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
+          ...(request.workspaceId === undefined ? {} : { workspaceId: request.workspaceId }),
           ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
         }
         patch.target = { kind: targetKind, ...(Object.keys(create).length === 0 ? {} : { create }) }
@@ -2733,8 +2774,56 @@ export class DshDriver {
     await this.assertSessionVisible(request.sessionId, 'forge_branches')
     const services = this.requireForgeServices()
     const live = this.requireLiveSession(services, request.sessionId, 'forge_branches')
-    const branches = await services.panel.branches(live, request.signal)
-    return { sessionId: request.sessionId, current: branches.current, branches: branches.branches }
+    if (typeof services.panel.branches === 'function') {
+      const branches = await services.panel.branches(live, request.signal)
+      return { sessionId: request.sessionId, current: branches.current, branches: branches.branches }
+    }
+    // DSH 0.4 removed branches(); diffBases() lists local and remote-tracking
+    // branches that the branch scope can compare with, and follow() reports the
+    // checked-out branch in its checkout state.
+    if (typeof services.panel.diffBases !== 'function') {
+      throw new DshCapabilityError(
+        'forgePanel',
+        'this DSH profile exposes neither forgePanel.branches() nor forgePanel.diffBases(), so branches cannot be listed.',
+      )
+    }
+    const bases = await services.panel.diffBases(live, null, '', request.signal)
+    const current = await this.forgeCurrentBranch(services.panel, live, request.signal)
+    const named = [...bases.local, ...bases.remote].map((branch) => branch.name)
+    const branches = current !== null && !named.includes(current) ? [current, ...named] : named
+    return { sessionId: request.sessionId, current, branches }
+  }
+
+  /**
+   * Read the current branch from the 0.4 panel state stream. Bounded so a stuck
+   * inspection degrades to an unknown current branch instead of hanging the tool.
+   */
+  private async forgeCurrentBranch(
+    panel: DshForgePanelService,
+    live: DshSessionHandle,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    if (typeof panel.follow !== 'function') return null
+    const controller = new AbortController()
+    const relay = (): void => controller.abort()
+    signal?.addEventListener('abort', relay, { once: true })
+    const timer = setTimeout(() => controller.abort(), 5_000)
+    if (typeof timer === 'object' && 'unref' in timer) timer.unref()
+    try {
+      for await (const state of panel.follow(live, controller.signal)) {
+        const checkout = state.checkout
+        if (checkout === undefined) return null
+        if (checkout.state === 'ready') return checkout.checkout.branch ?? null
+        if (checkout.state === 'none' || checkout.state === 'failed') return null
+      }
+      return null
+    } catch (error) {
+      if (signal?.aborted === true) throw error instanceof Error ? error : new Error(String(error))
+      return null
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', relay)
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -2794,7 +2883,7 @@ export class DshDriver {
         )
       }
     }
-    await fs.deleteFile(target, undefined, request.signal)
+    await fs.deleteFile(target, undefined, request.signal, this.fileWriteSandboxPolicy(request.cwd))
     return { path: displayPath, deleted: true }
   }
 
@@ -2863,6 +2952,7 @@ export class DshDriver {
         expectedDestination,
       },
       request.signal,
+      this.fileWriteSandboxPolicy(request.cwd),
     )
     return {
       source: sourcePath,
@@ -3035,12 +3125,43 @@ export class DshDriver {
           + 'The @deepseek-ai/dsh-base bundle provides it.',
       )
     }
-    const children = await service.listChildren(request.sessionId, request.signal)
-    if (request.includeDescendants !== true) {
-      return { sessionId: request.sessionId, children: [...children] }
+    if (typeof service.listChildren === 'function') {
+      const children = await service.listChildren(request.sessionId, request.signal)
+      if (request.includeDescendants !== true) {
+        return { sessionId: request.sessionId, children: [...children] }
+      }
+      if (typeof service.listDescendants !== 'function') {
+        throw new DshCapabilityError(
+          'subagents',
+          'this DSH profile cannot list subagent descendants (subagents.listDescendants is missing).',
+        )
+      }
+      const descendants = await service.listDescendants(request.sessionId, request.signal)
+      return { sessionId: request.sessionId, children: [...children], descendants: [...descendants] }
     }
-    const descendants = await service.listDescendants(request.sessionId, request.signal)
-    return { sessionId: request.sessionId, children: [...children], descendants: [...descendants] }
+    // DSH 0.4 removed listChildren(); listDescendants() carries the whole tree,
+    // with depth 1 being the direct children of the requested root.
+    if (typeof service.listDescendants === 'function') {
+      const descendants = await service.listDescendants(request.sessionId, request.signal)
+      const direct = descendants.filter((entry) => entry.depth === 1)
+      const children = direct.map((entry) => ({
+        id: entry.id,
+        createdAt: entry.createdAt,
+        ...(entry.mode === undefined ? {} : { mode: entry.mode }),
+        ...(entry.label === undefined ? {} : { label: entry.label }),
+        ...(entry.hasChildren === undefined ? {} : { hasChildren: entry.hasChildren }),
+        ...(entry.reason === undefined ? {} : { reason: entry.reason }),
+      }))
+      return {
+        sessionId: request.sessionId,
+        children,
+        ...(request.includeDescendants === true ? { descendants: [...descendants] } : {}),
+      }
+    }
+    throw new DshCapabilityError(
+      'subagents',
+      'this DSH profile exposes neither subagents.listChildren() nor subagents.listDescendants(), so the subagent tree cannot be read.',
+    )
   }
 
   /**
@@ -3157,18 +3278,48 @@ export class DshDriver {
     )
   }
 
-  private async toWorkspaceInfo(
-    workspace: ReturnType<DshWorkspaceRegistry['list']>[number],
-  ): Promise<WorkspaceInfo> {
+  /** The workspace's primary directory across DSH generations (0.4 moved it into the default environment). */
+  private workspaceDirectory(workspace: DshWorkspace): string {
+    if (typeof workspace.path === 'string') return workspace.path
+    const registry = this.requireWorkspaceRegistry()
+    const environmentId = workspace.defaultEnvironmentId
+    if (typeof environmentId === 'string' && typeof registry.environments?.mainDirectory === 'function') {
+      return registry.environments.mainDirectory(environmentId)
+    }
+    throw new DshCapabilityError(
+      'workspaceRegistry',
+      `workspace ${workspace.id} exposes neither a directory path nor a default environment; `
+        + 'this DSH version is not supported by the workspace tools.',
+    )
+  }
+
+  /** Whether the workspace's primary directory is still present (0.4 removed Workspace.status()). */
+  private async workspaceDirectoryStatus(
+    workspace: DshWorkspace,
+    path: string,
+  ): Promise<'ok' | 'missing-dir'> {
+    if (typeof workspace.status === 'function') return await workspace.status()
+    try {
+      const fs = this.requireFileSystem()
+      const target = await fs.resolve(path)
+      const info = await fs.stat(target)
+      return info?.type === 'directory' ? 'ok' : 'missing-dir'
+    } catch {
+      return 'missing-dir'
+    }
+  }
+
+  private async toWorkspaceInfo(workspace: DshWorkspace): Promise<WorkspaceInfo> {
+    const path = this.workspaceDirectory(workspace)
     return {
       id: workspace.id,
-      path: workspace.path,
+      path,
       title: workspace.title,
       createdAt: workspace.createdAt,
       updatedAt: workspace.updatedAt,
       sessionCount: workspace.sessionIds.length,
       sessionIds: [...workspace.sessionIds],
-      status: await workspace.status(),
+      status: await this.workspaceDirectoryStatus(workspace, path),
     }
   }
 
@@ -3313,7 +3464,7 @@ export class DshDriver {
       // directory from the workspace itself, so passing both — which is what
       // deriving `cwd` here and passing it on did — fails every call that names
       // a workspace, i.e. the primary path.
-      cwd = workspace.path
+      cwd = this.workspaceDirectory(workspace)
     }
 
     const agentPreset = optional(request.agentPreset) ?? optional(this.config.session.agentPreset)
@@ -4549,40 +4700,7 @@ export class DshDriver {
   }> {
     const query = request.query.trim()
     if (query === '') throw new Error('a search query must not be empty')
-    const controller = this.requireSessionController()
-    const search = (controller as { search?: unknown }).search
-    if (typeof search !== 'function') {
-      throw new Error(
-        'this DSH profile provides no sessionController.search(), so sessions cannot be searched. '
-          + 'The @deepseek-ai/dsh-api-session-controller package provides it, and it needs sessionQuery.',
-      )
-    }
-    let result: { items: readonly { sessionId: string; snippet: string }[]; hasMore: boolean }
-    try {
-      result = await (search as (
-        request: { query: string },
-        signal: AbortSignal,
-      ) => Promise<{ items: readonly { sessionId: string; snippet: string }[]; hasMore: boolean }>).call(
-        controller,
-        { query },
-        new AbortController().signal,
-      )
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      // Shipped compositions configure the session-query index with `openAt:
-      // "never"`, which turns full-text search off while leaving every exact read
-      // working. The harness message names the code but not the fix, so add it.
-      if (/SESSION_QUERY_SEARCH_DISABLED|search is disabled/i.test(message)) {
-        throw new Error(
-          'session search is disabled in this deployment: the session-query index is configured with '
-            + 'openAt "never". Set the `session-query-sqlite` row\'s openAt to "startup" or "first-search" '
-            + 'in the profile patch (search is opt-in in shipped compositions), or use session_list and '
-            + 'session_messages instead. '
-            + `(${message})`,
-        )
-      }
-      throw error
-    }
+    const result = await this.runSessionSearch(query)
     // A caller's own cap is applied on top of the harness bound; when it actually
     // cut something, `hasMore` says so even if the harness said false.
     const limit = request.limit === undefined ? undefined : Math.max(1, request.limit)
@@ -4618,6 +4736,64 @@ export class DshDriver {
       }),
       hasMore: limit !== undefined && result.items.length > limit ? true : result.hasMore,
       ...(hidden === 0 ? {} : { hidden }),
+    }
+  }
+
+  /**
+   * Run one cross-session search on whichever search surface the harness exposes.
+   *
+   * DSH through 0.3.x answered `sessionController.search({ query })`. DSH 0.4
+   * removed that endpoint and moved content search to `ctx.sessionSearch`
+   * (its unary `search()` collects the streamed hits into one bounded result).
+   */
+  private async runSessionSearch(query: string): Promise<{
+    items: readonly { sessionId: string; snippet: string }[]
+    hasMore: boolean
+  }> {
+    const controller = this.sessionController()
+    const legacy = (controller as { search?: unknown } | undefined)?.search
+    const service = serviceOf<DshSessionSearchService>(this.ctx, 'sessionSearch')
+    const modern = service?.search
+    let found: { readonly items: readonly DshSessionSearchHit[]; readonly hasMore: boolean }
+    try {
+      if (typeof legacy === 'function') {
+        found = await (legacy as (
+          request: { query: string },
+          signal: AbortSignal,
+        ) => Promise<{ readonly items: readonly DshSessionSearchHit[]; readonly hasMore: boolean }>).call(
+          controller,
+          { query },
+          new AbortController().signal,
+        )
+      } else if (service !== undefined && typeof modern === 'function') {
+        found = await modern.call(service, { query }, { signal: new AbortController().signal })
+      } else {
+        throw new Error(
+          'this DSH profile provides no sessionController.search() (DSH through 0.3.x) and no '
+            + 'ctx.sessionSearch.search() (DSH 0.4+), so sessions cannot be searched.',
+        )
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      // Earlier compositions configured the session-query index with `openAt:
+      // "never"`; 0.4 reports the same condition through SESSION_SEARCH_DISABLED.
+      if (/SESSION_QUERY_SEARCH_DISABLED|SESSION_SEARCH_DISABLED|search is disabled/i.test(message)) {
+        throw new Error(
+          'session search is disabled in this deployment: no full-text session index is available. '
+            + 'On DSH 0.4+ check the session-search provider; on earlier releases set the '
+            + '`session-query-sqlite` row\'s openAt to "startup" or "first-search" in the profile patch. '
+            + 'Use session_list and session_messages instead. '
+            + `(${message})`,
+        )
+      }
+      throw error
+    }
+    return {
+      items: found.items.flatMap((item) => {
+        const snippet = typeof item.snippet === 'string' ? item.snippet : item.match?.snippet
+        return typeof snippet === 'string' ? [{ sessionId: item.sessionId, snippet }] : []
+      }),
+      hasMore: found.hasMore,
     }
   }
 
@@ -5670,13 +5846,16 @@ export class DshDriver {
    * Read visible tool schemas across DSH generations:
    * - DSH <= 0.2.x exposes `registry.schemas(scope)`
    * - DSH 0.2.2+ / 0.3.x exposes `registry.definitions(scope)` (0.3.x removed `schemas`)
+   * - DSH 0.4+ exposes `registry.getAll(scope)` (removed `schemas` and `definitions`)
    */
   private visibleToolSchemas(registry: DshToolRegistry, scope?: unknown): readonly DshToolSchema[] {
     const raw = typeof registry.schemas === 'function'
       ? registry.schemas(scope)
       : typeof registry.definitions === 'function'
         ? registry.definitions(scope)
-        : []
+        : typeof registry.getAll === 'function'
+          ? registry.getAll(scope)
+          : []
     if (!Array.isArray(raw)) return []
     return raw.flatMap((entry) => {
       if (entry === null || typeof entry !== 'object') return []
@@ -5892,7 +6071,10 @@ export class DshDriver {
     },
   ): Promise<DshToolExecutionResult> {
     const callId = `dsh-as-mcp-${randomUUID()}`
-    if (typeof registry.resolve !== 'function') {
+    // 0.2.2-0.3.x mark the batch executor with `resolve`; 0.4 removed that marker
+    // (and `definitions`) and exposes `getAll`/`get` instead. Both take batches.
+    const batchContract = typeof registry.resolve === 'function' || typeof registry.getAll === 'function'
+    if (!batchContract) {
       return await registry.execute({
         callId,
         name: call.name,
@@ -6226,7 +6408,13 @@ export class DshDriver {
         )
       }
     }
-    const outcome = await fs.writeText(target, request.content)
+    const outcome = await fs.writeText(
+      target,
+      request.content,
+      undefined,
+      undefined,
+      this.fileWriteSandboxPolicy(request.cwd),
+    )
     return { path: fs.processPath(target), operation: outcome.operation, sha256: sha256OfText(request.content) }
   }
 
@@ -6326,7 +6514,7 @@ export class DshDriver {
       : before.slice(0, before.indexOf(request.oldText))
         + request.newText
         + before.slice(before.indexOf(request.oldText) + request.oldText.length)
-    await fs.writeText(target, after)
+    await fs.writeText(target, after, undefined, undefined, this.fileWriteSandboxPolicy(request.cwd))
     return {
       path: displayPath,
       replacements: request.replaceAll ? replacements : 1,
